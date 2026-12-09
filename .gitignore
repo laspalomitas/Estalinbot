@@ -4,3 +4,4 @@ session/
 *.zip
 .npm/
 .config/
+datos/
