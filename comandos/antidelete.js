@@ -1,12 +1,17 @@
-import { downloadMediaMessage } from '@yui-bails/yui-bails'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import * as ns from '@yui-bails/yui-bails'
+import config from '../config.js'
 
-// 👑 Número del owner (con código de país, sin + ni espacios)
-const OWNER = '521234567890@s.whatsapp.net'
+const descargarMedio = ns.downloadMediaMessage || ns.default?.downloadMediaMessage
 
-const cache = new Map() // id del mensaje -> mensaje guardado
-const MAX = 1000
-let activo = true
-let escuchando = false
+// Lo recuperado se manda al privado del owner (config.owner.number)
+const DUENO = `${config.owner.number}@s.whatsapp.net`
+
+const archivo = path.join(path.dirname(fileURLToPath(import.meta.url)), '../datos/antidelete.json')
+const cache = new Map() // id del mensaje -> mensaje guardado (solo de grupos con antidelete activo)
+const MAX = 500
 
 const TIPOS = {
   imageMessage: 'image',
@@ -15,105 +20,136 @@ const TIPOS = {
   stickerMessage: 'sticker'
 }
 
-function desenvolver(message) {
-  return (
-    message?.ephemeralMessage?.message ||
-    message?.viewOnceMessage?.message ||
-    message?.viewOnceMessageV2?.message ||
-    message?.documentWithCaptionMessage?.message ||
-    message
-  )
-}
-
-async function reenviar(sock, jid, msg) {
-  const esGrupo = jid.endsWith('@g.us')
-  const autor = msg.key.participant || msg.key.remoteJid
-
-  let chat = 'Chat privado'
-  if (esGrupo) {
-    chat = jid
-    try {
-      chat = (await sock.groupMetadata(jid)).subject
-    } catch {}
+// Los grupos activados se guardan en disco: así sigue funcionando aunque el bot se reinicie
+function cargar() {
+  try {
+    return new Set(JSON.parse(fs.readFileSync(archivo, 'utf8')))
+  } catch {
+    return new Set()
   }
+}
+function guardar() {
+  fs.mkdirSync(path.dirname(archivo), { recursive: true })
+  fs.writeFileSync(archivo, JSON.stringify([...activos]))
+}
+const activos = cargar()
 
+// Mensajes con "desaparecen" o documento con texto; los de "ver una vez" NO se desenvuelven a propósito
+const desenvolver = (c) => c?.ephemeralMessage?.message || c?.documentWithCaptionMessage?.message || c
+
+// Número visible de quien aparece en la clave de un mensaje
+const quien = (k) => '+' + String(k.participantPn || k.participantAlt || k.participant || k.remoteJid).split('@')[0].split(':')[0]
+
+async function reenviar(sock, jid, original, claveBorrado) {
+  let grupo = jid
+  try {
+    grupo = (await sock.groupMetadata(jid)).subject
+  } catch {}
+
+  const autor = quien(original.key)
+  const borro = claveBorrado ? quien(claveBorrado) : autor
   const aviso =
     `🕵️ *Mensaje borrado*\n` +
-    `💬 Chat: ${chat}\n` +
-    `👤 De: +${autor.split('@')[0]}`
+    `💬 Grupo: ${grupo}\n` +
+    `👤 De: ${autor}` +
+    (borro !== autor ? `\n🗑️ Lo borró: ${borro}` : '')
 
-  const contenido = desenvolver(msg.message)
+  const contenido = desenvolver(original.message)
+  if (!contenido) return
+
   const texto = contenido.conversation || contenido.extendedTextMessage?.text
+  if (texto) return sock.sendMessage(DUENO, { text: `${aviso}\n\n📝 ${texto}` })
 
-  if (texto) {
-    return sock.sendMessage(OWNER, { text: `${aviso}\n\n📝 ${texto}` })
-  }
-
-  const tipo = TIPOS[Object.keys(contenido)[0]]
-  if (!tipo) return
+  const clave = Object.keys(contenido).find((k) => TIPOS[k])
+  if (!clave) return
+  const tipo = TIPOS[clave]
 
   try {
-    const buffer = await downloadMediaMessage(
-      msg, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage }
-    )
-    await sock.sendMessage(OWNER, { text: aviso })
-    const extra = tipo === 'audio' ? { mimetype: 'audio/mp4' } : {}
-    await sock.sendMessage(OWNER, { [tipo]: buffer, ...extra })
-  } catch {
-    await sock.sendMessage(OWNER, { text: `${aviso}\n\n(No pude recuperar el archivo 😢)` })
+    const buffer = await descargarMedio({ key: original.key, message: contenido }, 'buffer', {}, { reuploadRequest: sock.updateMediaMessage })
+    await sock.sendMessage(DUENO, { text: aviso })
+    const extra =
+      tipo === 'audio' ? { mimetype: 'audio/mp4', ptt: Boolean(contenido.audioMessage?.ptt) }
+        : tipo === 'image' || tipo === 'video' ? { caption: contenido[clave].caption || undefined }
+          : {}
+    await sock.sendMessage(DUENO, { [tipo]: buffer, ...extra })
+  } catch (e) {
+    console.error('antidelete:', e?.message)
+    await sock.sendMessage(DUENO, { text: `${aviso}\n\n(No pude recuperar el archivo 😢)` })
   }
 }
 
-function iniciar(sock) {
-  if (escuchando) return
-  escuchando = true
+async function procesar(sock, msg) {
+  if (!msg.message) return
+  const jid = msg.key.remoteJid
+  if (!activos.has(jid)) return
 
+  // Mensaje eliminado (protocolMessage tipo 0 = REVOKE)
+  const proto = msg.message.protocolMessage
+  if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+    const original = cache.get(proto.key?.id)
+    if (!original) return
+    cache.delete(proto.key.id)
+    await reenviar(sock, jid, original, msg.key)
+    return
+  }
+
+  // Guardar mensaje normal
+  if (msg.key.fromMe) return
+  cache.set(msg.key.id, msg)
+  if (cache.size > MAX) cache.delete(cache.keys().next().value)
+}
+
+const conectados = new WeakSet()
+function iniciar(sock) {
+  if (conectados.has(sock)) return
+  conectados.add(sock)
   sock.ev.on('messages.upsert', async ({ messages }) => {
     for (const msg of messages) {
-      if (!msg.message) continue
-      if (msg.key.remoteJid === 'status@broadcast') continue
-
-      // Mensaje eliminado para todos (protocolMessage tipo 0 = REVOKE)
-      const proto = msg.message.protocolMessage
-      if (proto && proto.type === 0) {
-        const original = cache.get(proto.key.id)
-        if (activo && original) {
-          await reenviar(sock, msg.key.remoteJid, original)
-          cache.delete(proto.key.id)
-        }
-        continue
+      try {
+        await procesar(sock, msg)
+      } catch (e) {
+        console.error('antidelete:', e?.message)
       }
-
-      // Guardar mensaje normal
-      if (msg.key.fromMe) continue
-      cache.set(msg.key.id, msg)
-      if (cache.size > MAX) cache.delete(cache.keys().next().value)
     }
   })
+}
+
+async function esAdmin(sock, chat, sender) {
+  try {
+    const meta = await sock.groupMetadata(chat)
+    const yo = meta.participants.find((p) => [p.id, p.lid, p.phoneNumber, p.jid].filter(Boolean).includes(sender))
+    return Boolean(yo?.admin)
+  } catch {
+    return false
+  }
 }
 
 export default {
   name: 'antidelete',
   alias: ['antieliminar'],
-  async run(...params) {
-    // Soporta run(sock, m, args) y run({ sock, m, args })
-    const ctx = params[1] === undefined ? params[0] : null
-    const sock = ctx ? (ctx.sock || ctx.conn || ctx.client) : params[0]
-    const m = ctx ? (ctx.m || ctx.msg || ctx.message) : params[1]
-    const args = ctx ? (ctx.args || []) : (params[2] || [])
+  desc: 'Guarda para el owner los mensajes borrados: .antidelete on/off',
+  category: 'Grupos',
+  // El bot llama a init(sock) al conectarse, así el antidelete escucha desde el arranque
+  init: iniciar,
+  async run({ sock, chat, sender, isOwner, args, reply }) {
+    if (!chat.endsWith('@g.us')) return reply('🚫 Este comando solo funciona en grupos.')
 
-    const jid = m.key.remoteJid
     iniciar(sock)
 
     const opcion = (args[0] || '').toLowerCase()
+    if (opcion !== 'on' && opcion !== 'off') {
+      return reply(`Uso: ${config.prefix}antidelete on / off\nEstado en este grupo: ${activos.has(chat) ? 'activado ✅' : 'desactivado ❌'}`)
+    }
+    if (!(isOwner || (await esAdmin(sock, chat, sender)))) return reply('🔒 Solo los admins del grupo (o el owner) pueden cambiar esto.')
+
     if (opcion === 'on') {
-      activo = true
-      return sock.sendMessage(jid, { text: '🕵️ Antidelete activado en todos los chats.' }, { quoted: m })
+      activos.add(chat)
+      guardar()
+      return reply('🕵️ Antidelete activado en este grupo: los mensajes que se borren se guardan para el owner (lo anterior no se puede recuperar).')
     }
-    if (opcion === 'off') {
-      activo = false
-      return sock.sendMessage(jid, { text: '😴 Antidelete desactivado.' }, { quoted: m })
-    }
-    return sock.sendMessage(jid, { text: 'Uso: antidelete on / off' }, { quoted: m })
+    activos.delete(chat)
+    for (const [id, msg] of cache) if (msg.key.remoteJid === chat) cache.delete(id)
+    guardar()
+    return reply('😴 Antidelete desactivado.')
   }
 }
