@@ -4,6 +4,7 @@ import readline from 'node:readline/promises'
 import { rmSync } from 'node:fs'
 import config from './config.js'
 import { handle } from './handler.js'
+import { list } from './lib/loader.js'
 
 let retries = 0
 
@@ -38,6 +39,15 @@ async function start(link = null) {
   let codeRequested = false
 
   sock.ev.on('creds.update', saveCreds)
+
+  // Comandos que necesitan escuchar eventos desde el arranque (ej. antidelete) lo hacen con init(sock)
+  for (const cmd of list) {
+    try {
+      cmd.init?.(sock)
+    } catch (e) {
+      console.error(`⚠️ init de ${cmd.name} falló: ${e.message}`)
+    }
+  }
 
   sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
     if (qr && link) {
